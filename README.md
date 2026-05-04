@@ -100,7 +100,7 @@ iconoclast
 
 This is the finalized, standalone repository for submission. 
 - **Original 4-Month Development Repo:** [Haadesx/NLP_Project](https://github.com/Haadesx/NLP_Project)
-- **Copyright:** (C) 2025-2026 Varesh Patel + contributors
+- **Copyright:** (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
 - **License:** Released under AGPL-3.0-or-later. See [NOTICE.md](NOTICE.md) for full attribution details. 
 
 Thank you to the open-source community and Rutgers iLabs for providing the compute required to validate this hypothesis at scale.
