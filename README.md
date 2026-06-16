@@ -2,6 +2,18 @@
 
 > **A 4-Month Journey to Beat the HERETIC Baseline in Open-Weight Model Alignment**
 
+**`pip install iconoclast-llm`** — Abliterate any LLM in one command.
+
+```bash
+pip install iconoclast-llm
+iconoclast abliterate --model Qwen/Qwen2.5-7B-Instruct --output ./my-model
+# Then serve it:
+pip install 'iconoclast-llm[serve]'
+iconoclast serve --model ./my-model --port 8000
+```
+
+---
+
 Welcome to **ICONOCLAST**, the standalone, finalized research artifact representing over four months of rigorous development, testing, and cluster-scale evaluation. 
 
 This repository isolates our representation editing framework from the broader coursework workspace to clearly showcase our methodology, our results, and how we decisively outperformed the HERETIC baseline.
