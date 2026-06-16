@@ -1,12 +1,13 @@
 [project]
 name = "iconoclast-llm"
-version = "0.2.0"
+version = "0.2.1"
 description = "ICONOCLAST — Discriminative representation editing for open-weight LLMs. Beats HERETIC baseline across all tested models."
 license = "AGPL-3.0-or-later"
 authors = [
     { name = "Varesh Patel" }
 ]
 requires-python = ">=3.10"
+readme = "README.md"
 keywords = ["llm", "transformer", "alignment", "abliteration", "representation-editing", "safety"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -54,6 +55,11 @@ serve = [
     "fastapi>=0.100",
     "uvicorn>=0.20",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Haadesx/Iconoclast"
+Repository = "https://github.com/Haadesx/Iconoclast"
+Documentation = "https://github.com/Haadesx/Iconoclast"
 
 [project.scripts]
 iconoclast = "iconoclast.cli:main"
