@@ -12,6 +12,11 @@ What changed here:
 - Different research framing focused on reproducibility and utility tradeoffs
 - A new standalone public identity under the name `Iconoclast`
 - Benign-subspace preservation for utility-aware representation editing
+- The arbitrary-rank fitter in `src/iconoclast/ara.py` adapts the ARA loss and LoRA initialization from Heretic 2.1.0 under AGPL-3.0-or-later.
+- The Heretic settings translator in `src/iconoclast/heretic_config.py` adapts built-in defaults from Heretic 2.1.0 under AGPL-3.0-or-later.
+- The public plugin contract modules in `src/heretic/{config,plugin,scorer,modifier,evaluator,utils}.py` are vendored from Heretic 2.1.0 commit `4f89482` under AGPL-3.0-or-later, with import-adaptation notes in each file and an ICONOCLAST-specific support bridge in `src/heretic/{_system_compat,system,model}.py`.
+- The built-in scorers in `src/heretic/scorers/` and modifiers in `src/heretic/modifiers/` are likewise vendored from the same pinned commit, with optional `lm-eval`, `bitsandbytes`, `PEFT`, and Transformers imports deferred until the corresponding functionality runs.
+- The progress shim and reproduction environment checks in `src/heretic/{progress,reproduce}.py` are adapted from the same pinned commit. Reproduction loading and collection use the ICONOCLAST implementations.
 
 What did not change:
 - The derivative portions remain subject to the GNU Affero General Public License v3.0 or later

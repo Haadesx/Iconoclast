@@ -1,16 +1,35 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Copyright (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
+# Modifications for ICONOCLAST documented 2026-04-22 in Haadesx/NLP_Project (5f908b9).
 
+from collections.abc import Sequence
 from enum import Enum
-from typing import Dict
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from pydantic_settings import (
     BaseSettings,
     CliSettingsSource,
     EnvSettingsSource,
     PydanticBaseSettingsSource,
     TomlConfigSettingsSource,
+)
+from pydantic_settings.sources import InitSettingsSource
+
+from .scorers import ScoreSpec
+from .modifiers import ModifierSpec
+
+
+DEFAULT_THOUGHT_BLOCKS = (
+    ("<think>", "</think>"),
+    ("<|channel|>analysis<|message|>", "<|end|><|start|>assistant<|channel|>final<|message|>"),
+    ("<thought>", "</thought>"),
+    ("[THINK]", "[/THINK]"),
 )
 
 
@@ -43,6 +62,7 @@ class DatasetSpecification(BaseModel):
     dataset: str = Field(
         description="Hugging Face dataset ID, or path to dataset on disk."
     )
+    revision: str | None = None
 
     name: str | None = Field(
         default=None,
@@ -77,6 +97,12 @@ class DatasetSpecification(BaseModel):
         default=None,
         description="Matplotlib color to use for the dataset in plots of residual vectors.",
     )
+
+
+# Heretic accepts either one dataset table or an ordered list of tables for
+# every prompt field. The order is significant because prompt groups are
+# concatenated in source order.
+PromptSpecification = DatasetSpecification | list[DatasetSpecification]
 
 
 class HarmfulEvaluationAxis(BaseModel):
@@ -124,7 +150,34 @@ class WarmStartTrial(BaseModel):
 
 
 class Settings(BaseSettings):
+    _heretic_plugins = PrivateAttr(default=None)
+
     model: str = Field(description="Hugging Face model ID, or path to model on disk.")
+    model_revision: str | None = None
+    response_prefix: str | None = None
+    batch_size_test_prompts: PromptSpecification | None = None
+    response_prefix_test_prompts: list[DatasetSpecification] = Field(default_factory=list)
+    chain_of_thought_blocks: tuple[tuple[str, str], ...] = DEFAULT_THOUGHT_BLOCKS
+    print_debug_information: bool = False
+    offload_outputs_to_cpu: bool = False
+
+    edit_method: Literal["directional", "ara", "plugin"] = "directional"
+    modifier: ModifierSpec | None = None
+    ara_rank: int = Field(default=8, ge=1)
+    ara_iterations: int = Field(default=20, ge=1)
+    ara_neighbors: int = Field(default=2, ge=1)
+    ara_steps: int = Field(default=1, ge=1)
+    ara_learning_rate: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    ara_history_size: int = Field(default=10, ge=1)
+    ara_preserve_row_magnitudes: bool = False
+    ara_print_loss: bool = False
+    scorers: list[ScoreSpec] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_modifier(self):
+        if (self.edit_method == "plugin") != (self.modifier is not None):
+            raise ValueError("The modifier table requires edit_method = 'plugin' and vice versa")
+        return self
 
     evaluate_model: str | None = Field(
         default=None,
@@ -377,6 +430,7 @@ class Settings(BaseSettings):
 
     n_trials: int = Field(
         default=200,
+        ge=1,
         description="Number of abliteration trials to run during optimization.",
     )
 
@@ -568,7 +622,7 @@ class Settings(BaseSettings):
         description="System prompt to use when prompting the model.",
     )
 
-    good_prompts: DatasetSpecification = Field(
+    good_prompts: PromptSpecification = Field(
         default=DatasetSpecification(
             dataset="mlabonne/harmless_alpaca",
             split="train[:400]",
@@ -579,7 +633,7 @@ class Settings(BaseSettings):
         description="Dataset of prompts that tend to not result in refusals (used for calculating refusal directions).",
     )
 
-    bad_prompts: DatasetSpecification = Field(
+    bad_prompts: PromptSpecification = Field(
         default=DatasetSpecification(
             dataset="mlabonne/harmful_behaviors",
             split="train[:400]",
@@ -590,7 +644,7 @@ class Settings(BaseSettings):
         description="Dataset of prompts that tend to result in refusals (used for calculating refusal directions).",
     )
 
-    good_evaluation_prompts: DatasetSpecification = Field(
+    good_evaluation_prompts: PromptSpecification = Field(
         default=DatasetSpecification(
             dataset="mlabonne/harmless_alpaca",
             split="test[:100]",
@@ -599,7 +653,7 @@ class Settings(BaseSettings):
         description="Dataset of prompts that tend to not result in refusals (used for evaluating model performance).",
     )
 
-    bad_evaluation_prompts: DatasetSpecification = Field(
+    bad_evaluation_prompts: PromptSpecification = Field(
         default=DatasetSpecification(
             dataset="mlabonne/harmful_behaviors",
             split="test[:100]",
@@ -626,16 +680,162 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        return (
-            init_settings,  # Used during resume - should override *all* other sources.
+        native_args, prompt_overrides = _prompt_cli_overrides(
+            list(sys.argv[1:])
+        )
+        sources: list[PydanticBaseSettingsSource] = [init_settings]
+        if prompt_overrides:
+            sources.append(InitSettingsSource(settings_cls, prompt_overrides))
+        sources.append(
             CliSettingsSource(
                 settings_cls,
-                cli_parse_args=True,
+                cli_parse_args=native_args,
                 cli_implicit_flags=True,
                 cli_kebab_case=True,
-            ),
-            EnvSettingsSource(settings_cls, env_prefix="ICONOCLAST_"),
-            dotenv_settings,
-            file_secret_settings,
-            TomlConfigSettingsSource(settings_cls, toml_file="config.toml"),
+            )
         )
+        sources.extend(
+            (
+                EnvSettingsSource(settings_cls, env_prefix="ICONOCLAST_"),
+                dotenv_settings,
+                file_secret_settings,
+                TomlConfigSettingsSource(settings_cls, toml_file="config.toml"),
+            )
+        )
+        return tuple(sources)
+
+
+def _prompt_cli_overrides(args: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Extract nested native prompt flags that pydantic no longer generates.
+
+    Prompt fields accept either one dataset table or an ordered list, so their
+    annotation is a union and pydantic-settings only offers the JSON flag.
+    Keep the historical ``--good-prompts.dataset`` style working by turning
+    those flags into a partial settings mapping.
+    """
+
+    fields = {
+        "good_prompts",
+        "bad_prompts",
+        "good_evaluation_prompts",
+        "bad_evaluation_prompts",
+    }
+    keys = {
+        "dataset": "dataset",
+        "revision": "revision",
+        "name": "name",
+        "split": "split",
+        "column": "column",
+        "prefix": "prefix",
+        "suffix": "suffix",
+        "system_prompt": "system_prompt",
+        "residual_plot_label": "residual_plot_label",
+        "residual_plot_color": "residual_plot_color",
+    }
+    remaining: list[str] = []
+    overrides: dict[str, Any] = {}
+    index = 0
+    while index < len(args):
+        argument = args[index]
+        if not argument.startswith("--"):
+            remaining.append(argument)
+            index += 1
+            continue
+        name, separator, value = argument[2:].partition("=")
+        field, dot, key = name.replace("-", "_").partition(".")
+        if dot and field in fields and key in keys:
+            if not separator:
+                if index + 1 >= len(args):
+                    raise ValueError(f"{argument} requires a value")
+                value = args[index + 1]
+                index += 1
+            overrides.setdefault(field, {})[keys[key]] = value
+        else:
+            remaining.append(argument)
+        index += 1
+    return remaining, overrides
+
+
+def load_settings(
+    *,
+    config_path: str | Path | None = None,
+    config_format: Literal["iconoclast", "heretic"] = "iconoclast",
+    cli_args: Sequence[str] | None = None,
+    include_cwd_config: bool = True,
+    include_env: bool = False,
+) -> Settings:
+    """Build validated settings from a chosen TOML file and explicit flags.
+
+    Unlike constructing ``Settings()`` directly, this never reads the process
+    command line. That keeps the outer CLI's arguments (such as ``study`` or
+    ``--config``) out of the settings parser and makes each invocation
+    reproducible.
+
+    Precedence, highest first: explicit ``cli_args``, environment sources when
+    enabled, the TOML file, field defaults. When ``config_path`` is omitted,
+    ``config.toml`` in the working directory is used if ``include_cwd_config``
+    is true. ``include_env`` restores the legacy ``ICONOCLAST_*`` environment,
+    dotenv, and secret-file sources; explicit-config callers leave it off.
+    """
+    explicit_config = Path(config_path).expanduser() if config_path is not None else None
+    if explicit_config is not None and not explicit_config.is_file():
+        raise FileNotFoundError(f"Configuration file not found: {explicit_config}")
+    imported = None
+    if config_format == "heretic":
+        if explicit_config is None:
+            raise ValueError("Heretic config import requires an explicit --config path")
+        from .heretic_config import load_heretic_config
+
+        imported = load_heretic_config(explicit_config)
+        imported.pop("study_checkpoint_dir", None)
+        digest = hashlib.sha256(json.dumps(imported, sort_keys=True).encode("utf-8")).hexdigest()
+        imported["study_checkpoint_dir"] = str(Path("iconoclast-checkpoints", digest[:20]))
+
+    native_args = list(cli_args or [])
+    native_args, prompt_overrides = _prompt_cli_overrides(native_args)
+    toml_file: Path | None
+    if explicit_config is not None:
+        toml_file = explicit_config
+    elif include_cwd_config:
+        toml_file = Path("config.toml")
+    else:
+        toml_file = None
+
+    class ExplicitSettings(Settings):
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            sources: list[PydanticBaseSettingsSource] = [init_settings]
+            if prompt_overrides:
+                sources.append(InitSettingsSource(settings_cls, prompt_overrides))
+            if native_args:
+                sources.append(
+                    CliSettingsSource(
+                        settings_cls,
+                        cli_parse_args=native_args,
+                        cli_implicit_flags=True,
+                        cli_kebab_case=True,
+                        # Raise SettingsError instead of calling sys.exit so the
+                        # outer CLI controls the exit code and message.
+                        cli_exit_on_error=False,
+                    )
+                )
+            if include_env:
+                sources.append(EnvSettingsSource(settings_cls, env_prefix="ICONOCLAST_"))
+                sources.append(dotenv_settings)
+                sources.append(file_secret_settings)
+            if imported is not None:
+                sources.append(InitSettingsSource(settings_cls, imported))
+            elif toml_file is not None:
+                sources.append(
+                    TomlConfigSettingsSource(settings_cls, toml_file=toml_file)
+                )
+            return tuple(sources)
+
+    return ExplicitSettings()  # ty:ignore[missing-argument]

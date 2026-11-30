@@ -1,8 +1,9 @@
 [project]
 name = "iconoclast-llm"
-version = "0.2.1"
-description = "ICONOCLAST — Discriminative representation editing for open-weight LLMs. Beats HERETIC baseline across all tested models."
+version = "0.3.0rc11"
+description = "A representation-editing research framework for open-weight language models."
 license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE.md"]
 authors = [
     { name = "Varesh Patel" }
 ]
@@ -34,6 +35,9 @@ dependencies = [
     "pydantic-settings>=2.13",
     "questionary>=2.1",
     "rich>=14.3",
+    "tomli-w>=1.2",
+    "torch",
+    "tqdm>=4.67",
     "transformers>=5.3",
 ]
 
@@ -63,10 +67,11 @@ Documentation = "https://github.com/Haadesx/Iconoclast"
 
 [project.scripts]
 iconoclast = "iconoclast.cli:main"
+heretic = "heretic.main:main"
 
 [build-system]
 requires = ["uv_build>=0.8.11,<0.9.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "iconoclast"
+module-name = ["iconoclast", "heretic"]

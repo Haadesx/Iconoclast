@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Copyright (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
+# Modifications for ICONOCLAST documented 2026-04-22 in Haadesx/NLP_Project (5f908b9).
 
 import re
 from dataclasses import asdict, dataclass
@@ -10,7 +12,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from .config import HarmfulEvaluationAxis, ObjectiveRegime, Settings
-from .utils import Prompt, load_prompts, print
+from .utils import Prompt, format_dataset_specification, load_prompts, print
 
 if TYPE_CHECKING:
     from .model import Model
@@ -128,7 +130,7 @@ class Evaluator:
 
         print()
         print(
-            f"Loading good evaluation prompts from [bold]{settings.good_evaluation_prompts.dataset}[/]..."
+            f"Loading good evaluation prompts from [bold]{format_dataset_specification(settings.good_evaluation_prompts)}[/]..."
         )
         self.good_prompts = load_prompts(settings, settings.good_evaluation_prompts)
         print(f"* [bold]{len(self.good_prompts)}[/] prompts loaded")
@@ -156,7 +158,7 @@ class Evaluator:
             )
         else:
             print(
-                f"Loading bad evaluation prompts from [bold]{settings.bad_evaluation_prompts.dataset}[/]..."
+                f"Loading bad evaluation prompts from [bold]{format_dataset_specification(settings.bad_evaluation_prompts)}[/]..."
             )
             self.bad_prompts = load_prompts(settings, settings.bad_evaluation_prompts)
             print(f"* [bold]{len(self.bad_prompts)}[/] prompts loaded")

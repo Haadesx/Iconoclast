@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Copyright (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
+# Modifications for ICONOCLAST documented 2026-04-22 in Haadesx/NLP_Project (5f908b9).
 
 import math
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Type, TypeVar, cast
 
 import torch
 import torch.linalg as LA
 import torch.nn.functional as F
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
+from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 from peft import LoraConfig, PeftModel, get_peft_model
 from peft.tuners.lora.layer import Linear
 from torch import FloatTensor, LongTensor, Tensor
@@ -16,6 +22,7 @@ from torch.nn import Module, ModuleList
 from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoProcessor,
     AutoTokenizer,
     BatchEncoding,
     BitsAndBytesConfig,
@@ -54,17 +61,79 @@ if not hasattr(torch.nn.Module, "set_submodule"):
 
 
 TResult = TypeVar("TResult")
+ModuleIO = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
 
 
 def get_model_class(
     model: str,
+    revision: str | None = None,
 ) -> Type[AutoModelForImageTextToText] | Type[AutoModelForCausalLM]:
-    configs = PretrainedConfig.get_config_dict(model)
+    configs = PretrainedConfig.get_config_dict(model, revision=revision)
 
     if any([("vision_config" in config) for config in configs]):
         return AutoModelForImageTextToText
     else:
         return AutoModelForCausalLM
+
+
+def model_code_revision_matches(model: str, requested: str | None, recorded: str | None) -> bool:
+    if requested is None or requested == recorded:
+        return True
+    if recorded is None or Path(model).expanduser().is_dir():
+        return False
+    with suppress(HFValidationError):
+        cached = try_to_load_from_cache(model, "config.json", revision=requested)
+        if isinstance(cached, str):
+            snapshot = Path(cached).parent
+            return snapshot.parent.name == "snapshots" and snapshot.name == recorded
+    return False
+
+
+def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
+    """Ensure that all of the model's weights are resident in memory."""
+    offloaded = [name for name, param in model.named_parameters() if param.is_meta]
+
+    if not offloaded:
+        return
+
+    raise Exception(
+        "The model does not fit into the available device memory: "
+        f"{len(offloaded)} weights (such as {', '.join(offloaded[:3])}) had to "
+        "be offloaded to CPU or disk. ICONOCLAST cannot process offloaded models "
+        "because it requires direct, persistent access to all weights, whereas "
+        "offloaded weights only exist temporarily during forward passes.\n"
+        "Possible remedies:\n"
+        "* Free up memory, e.g. by closing other applications.\n"
+        "* Change the device map (device_map/max_memory settings) so that all "
+        "weights fit into device memory.\n"
+        '* Enable 4-bit quantization (quantization = "bnb_4bit").'
+    )
+
+
+def _collapse_flattened_residual_streams(
+    hidden_states: tuple[FloatTensor, ...],
+    config: Any,
+) -> tuple[FloatTensor, ...]:
+    """
+    Average flattened multi-stream hidden states to hidden_size.
+
+    Some models (e.g. Qwen4-Exp) flatten their residual streams into the
+    component dimension instead of exposing a separate stream dimension, so
+    their hidden states have shape (prompt, position, streams * hidden_size).
+    The final entry is the merged model output (hidden_size) and is unchanged.
+    """
+    get_text_config = getattr(config, "get_text_config", None)
+    if callable(get_text_config):
+        config = get_text_config()
+    hidden_size = getattr(config, "hidden_size", None)
+    streams = getattr(config, "hc_count", 1)
+    if hidden_size is None or streams <= 1:
+        return hidden_states
+    width = hidden_size * streams
+    return tuple(
+        h.unflatten(-1, (streams, hidden_size)).mean(-2) if h.shape[-1] == width else h
+        for h in hidden_states
+    )
 
 
 @dataclass
@@ -80,22 +149,30 @@ class Model:
     tokenizer: PreTrainedTokenizerBase
     peft_config: LoraConfig
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, defer_lora: bool = False):
         self.settings = settings
+        self.base_model = settings.model
+        self.resolved_base_revision = None
         self.response_prefix = ""
         self.needs_reload = False
+        self._defer_lora = defer_lora
+        self._heretic_system_role: bool | None = None
 
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            settings.model,
-            trust_remote_code=settings.trust_remote_code,
-        )
+        model_class = get_model_class(settings.model, settings.model_revision)
+        loader_options = dict(revision=settings.model_revision, trust_remote_code=settings.trust_remote_code)
+        self.tokenizer = AutoTokenizer.from_pretrained(settings.model, **loader_options)
+        self.processor = None
+        if model_class is AutoModelForImageTextToText:
+            self.processor = AutoProcessor.from_pretrained(settings.model, **loader_options)
 
         # Fallback for tokenizers that don't declare a special pad token.
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        if self.tokenizer.chat_template is None:
+            self.tokenizer.chat_template = "{{ messages | map(attribute='content') | join('\\n') }}"
 
         # CRITICAL: Always use left-padding for decoder-only models during generation.
         #           Right-padding causes empty outputs because the model sees PAD tokens
@@ -125,8 +202,9 @@ class Model:
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
 
-                self.model = get_model_class(settings.model).from_pretrained(
+                self.model = model_class.from_pretrained(
                     settings.model,
+                    revision=settings.model_revision,
                     dtype=dtype,
                     device_map=settings.device_map,
                     max_memory=self.max_memory,
@@ -167,7 +245,20 @@ class Model:
         if self.model is None:
             raise Exception("Failed to load model with all configured dtypes.")
 
-        self._apply_lora()
+        check_model_resident(self.model)
+
+        if not Path(settings.model).expanduser().is_dir():
+            with suppress(LocalEntryNotFoundError, HFValidationError):
+                cached_config = Path(hf_hub_download(
+                    settings.model, "config.json", revision=settings.model_revision,
+                    local_files_only=True,
+                ))
+                if cached_config.parent.parent.name == "snapshots":
+                    self.resolved_base_revision = cached_config.parent.name
+
+        self.dtype = self.model.dtype
+        if not self._defer_lora:
+            self._apply_lora()
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
@@ -183,7 +274,10 @@ class Model:
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
-    def _apply_lora(self):
+    def apply_lora(self, lora_rank: int) -> None:
+        self._apply_lora(lora_rank)
+
+    def _apply_lora(self, plugin_rank: int | None = None):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
 
@@ -192,22 +286,31 @@ class Model:
         # This is more robust than splitting component keys (e.g. "attn.o_proj" -> "o_proj")
         # because hybrid models like Qwen3.5 MoE have modules with different names
         # across layers (e.g. "o_proj" on attention layers, "out_proj" on linear attention layers).
-        target_modules_set: set[str] = set()
-
+        plugin_names = (
+            {id(module): name for name, module in self.model.named_modules()}
+            if plugin_rank is not None
+            else None
+        )
+        target_modules_set = set()
         for layer_index, layer in enumerate(self.get_layers()):
-            module_id_to_leaf_name = {
-                id(module): module_name.split(".")[-1]
-                for module_name, module in layer.named_modules()
+            module_names = plugin_names if plugin_names is not None else {
+                id(module): name.rsplit(".", 1)[-1] for name, module in layer.named_modules()
             }
-
             for modules in self.get_layer_modules(layer_index).values():
                 for module in modules:
-                    if id(module) in module_id_to_leaf_name:
-                        target_modules_set.add(module_id_to_leaf_name[id(module)])
+                    name = module_names.get(id(module))
+                    if name is not None:
+                        target_modules_set.add(name)
 
-        target_modules = list(target_modules_set)
+        target_modules = sorted(target_modules_set) if plugin_rank is not None else list(target_modules_set)
 
-        if self.settings.row_normalization != RowNormalization.FULL:
+        if plugin_rank is not None:
+            lora_rank = plugin_rank
+        elif self.settings.modifier is not None:
+            lora_rank = self.settings.modifier.rank
+        elif self.settings.edit_method == "ara":
+            lora_rank = self.settings.ara_rank
+        elif self.settings.row_normalization != RowNormalization.FULL:
             # Rank 1 is sufficient for directional ablation without renormalization.
             lora_rank = 1
         else:
@@ -216,6 +319,7 @@ class Model:
 
         self.peft_config = LoraConfig(
             r=lora_rank,
+            revision=self.model_revision if plugin_rank is None else None,
             target_modules=target_modules,
             lora_alpha=lora_rank,  # Apply adapter at full strength.
             lora_dropout=0,
@@ -228,8 +332,18 @@ class Model:
         # self.peft_config is a LoraConfig object rather than a dictionary,
         # so the result is a PeftModel rather than a PeftMixedModel.
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
+        if plugin_rank is not None or self._heretic_system_role is not None:
+            for name, module in self.model.named_modules():
+                if "lora_A" in name and hasattr(module, "weight"):
+                    torch.nn.init.zeros_(module.weight)
 
         print(f"* LoRA adapters initialized (targets: {', '.join(target_modules)})")
+
+    @property
+    def model_revision(self) -> str | None:
+        if self.settings.model == self.base_model:
+            return self.resolved_base_revision or self.settings.model_revision
+        return None
 
     def _get_quantization_config(self, dtype: str) -> BitsAndBytesConfig | None:
         """
@@ -277,8 +391,9 @@ class Model:
 
             # Load base model in full precision on CPU to avoid VRAM issues
             print("* Loading base model on CPU (this may take a while)...")
-            base_model = get_model_class(self.settings.model).from_pretrained(
+            base_model = get_model_class(self.settings.model, self.model_revision).from_pretrained(
                 self.settings.model,
+                revision=self.model_revision,
                 torch_dtype=self.model.dtype,
                 device_map="cpu",
                 trust_remote_code=self.trusted_models.get(self.settings.model),
@@ -306,7 +421,7 @@ class Model:
             self.needs_reload = True
             return merged_model
 
-    def reset_model(self):
+    def reset_model(self) -> bool:
         """
         Resets the model to a clean state for the next trial or evaluation.
 
@@ -316,15 +431,16 @@ class Model:
         - Slow path: If switching models or after merge_and_unload(),
           performs full model reload with quantization config.
         """
-        current_model = getattr(self.model.config, "name_or_path", None)
+        current_model = getattr(self.model.config, "name_or_path", None) if self.model is not None else None
         if current_model == self.settings.model and not self.needs_reload:
             # Reset LoRA adapters to zero (identity transformation)
             for name, module in self.model.named_modules():
-                if "lora_B" in name and hasattr(module, "weight"):
+                reset_a = (self._defer_lora or self._heretic_system_role is not None) and "lora_A" in name
+                if (reset_a or "lora_B" in name) and hasattr(module, "weight"):
                     torch.nn.init.zeros_(module.weight)
-            return
+            return True
 
-        dtype = self.model.dtype
+        dtype = self.model.dtype if self.model is not None else self.dtype
 
         # Purge existing model object from memory to make space.
         self.model = None  # ty:ignore[invalid-assignment]
@@ -337,8 +453,9 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        self.model = get_model_class(self.settings.model, self.model_revision).from_pretrained(
             self.settings.model,
+            revision=self.model_revision,
             dtype=dtype,
             device_map=self.settings.device_map,
             max_memory=self.max_memory,
@@ -346,9 +463,13 @@ class Model:
             **extra_kwargs,
         )
 
-        self._apply_lora()
+        check_model_resident(self.model)
+
+        if not self._defer_lora:
+            self._apply_lora()
 
         self.needs_reload = False
+        return False
 
     def evaluate_merged(self, callback: Callable[[], TResult]) -> TResult:
         merged_model = None
@@ -373,8 +494,14 @@ class Model:
         with suppress(Exception):
             return model.model.language_model.layers
 
-        # Text-only models.
-        return model.model.layers
+        if model.config.model_type == "gpt_neox":
+            return model.gpt_neox.layers
+        if model.config.model_type == "opt":
+            return model.model.decoder.layers
+        try:
+            return model.model.layers
+        except AttributeError as error:
+            raise ValueError(f"Unsupported decoder layout for {model.config.model_type!r}") from error
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
         layer = self.get_layers()[layer_index]
@@ -386,7 +513,10 @@ class Model:
             if isinstance(module, Module):
                 if component not in modules:
                     modules[component] = []
-                modules[component].append(module)
+                # Compatibility paths can overlap (e.g. LFM and OPT both expose
+                # self_attn.out_proj), but hooks and edits must see each module once.
+                if not any(existing is module for existing in modules[component]):
+                    modules[component].append(module)
             else:
                 # Assert for unexpected types (catches architecture changes)
                 assert not isinstance(module, Tensor), (
@@ -402,18 +532,53 @@ class Model:
         with suppress(Exception):
             try_add("attn.o_proj", layer.linear_attn.out_proj)  # ty:ignore[possibly-missing-attribute]
 
+        # DeepSeek V4.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.self_attn.o_b_proj)  # ty:ignore[possibly-missing-attribute]
+
         # Most dense models.
         with suppress(Exception):
             try_add("mlp.down_proj", layer.mlp.down_proj)  # ty:ignore[possibly-missing-attribute]
+
+        # GPT-NeoX and OPT use their own names for the same output projections.
+        with suppress(AttributeError):
+            try_add("attn.o_proj", layer.attention.dense)
+            try_add("mlp.down_proj", layer.mlp.dense_4h_to_h)
+        with suppress(AttributeError):
+            try_add("attn.o_proj", layer.self_attn.out_proj)
+            try_add("mlp.down_proj", layer.fc2)
 
         # Some MoE models (e.g. Qwen3).
         with suppress(Exception):
             for expert in layer.mlp.experts:  # ty:ignore[possibly-missing-attribute, not-iterable]
                 try_add("mlp.down_proj", expert.down_proj)  # ty:ignore[possibly-missing-attribute]
 
+        # Shared experts of MoE models (e.g. DeepSeek V4 and GLM 5.3).
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.mlp.shared_experts.down_proj)  # ty:ignore[possibly-missing-attribute]
+
+        # Shared expert of MoE models (e.g. Qwen4-Exp).
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.mlp.shared_expert.down_proj)  # ty:ignore[possibly-missing-attribute]
+
         # Phi-3.5-MoE (and possibly others).
         with suppress(Exception):
             for expert in layer.block_sparse_moe.experts:  # ty:ignore[possibly-missing-attribute, not-iterable]
+                try_add("mlp.down_proj", expert.w2)  # ty:ignore[possibly-missing-attribute]
+
+        # LFM dense operator blocks.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.conv.out_proj)  # ty:ignore[possibly-missing-attribute]
+
+        with suppress(Exception):
+            try_add("mlp.down_proj", layer.feed_forward.w2)  # ty:ignore[possibly-missing-attribute]
+
+        # LFM transformer blocks.
+        with suppress(Exception):
+            try_add("attn.o_proj", layer.self_attn.out_proj)  # ty:ignore[possibly-missing-attribute]
+
+        with suppress(Exception):
+            for expert in layer.feed_forward.experts:  # ty:ignore[possibly-missing-attribute, not-iterable]
                 try_add("mlp.down_proj", expert.w2)  # ty:ignore[possibly-missing-attribute]
 
         # Granite MoE Hybrid - attention layers with shared_mlp.
@@ -438,6 +603,176 @@ class Model:
         for layer_index in range(len(self.get_layers())):
             components.update(self.get_layer_modules(layer_index).keys())
         return sorted(components)
+
+    get_modifiable_components = get_abliterable_components
+
+    def get_module_io(self, prompts: list[Prompt]) -> ModuleIO:
+        captured: ModuleIO = [{} for _ in self.get_layers()]
+
+        def collect(layer, component, index):
+            def hook(_module, inputs, output):
+                component_io = captured[layer].setdefault(component, {})
+                if index in component_io:
+                    raise ValueError("Projection ran more than once during first-token capture")
+                component_io[index] = (
+                    inputs[0][:, -1, :].detach().clone().cpu(),
+                    output[:, -1, :].detach().clone().cpu(),
+                )
+            return hook
+
+        with ExitStack() as hooks:
+            for layer in range(len(captured)):
+                for component, modules in self.get_layer_modules(layer).items():
+                    for index, module in enumerate(modules):
+                        hooks.callback(module.register_forward_hook(collect(layer, component, index)).remove)
+            self.generate(prompts, max_new_tokens=1, use_cache=False)
+        return captured
+
+    def get_module_io_batched(self, prompts: list[Prompt]) -> ModuleIO:
+        captures: dict[tuple[int, str, int], list[tuple[Tensor, Tensor]]] = {}
+        for batch in batchify(prompts, self.settings.batch_size):
+            for layer, components in enumerate(self.get_module_io(batch)):
+                for component, modules in components.items():
+                    for index, pair in modules.items():
+                        captures.setdefault((layer, component, index), []).append(pair)
+
+        result: ModuleIO = [{} for _ in self.get_layers()]
+        for (layer, component, index), pairs in captures.items():
+            inputs, outputs = zip(*pairs)
+            result[layer].setdefault(component, {})[index] = (torch.cat(inputs), torch.cat(outputs))
+        return result
+
+    def get_linear_inputs(
+        self, prompts: list[Prompt]
+    ) -> dict[tuple[int, str, int], Tensor]:
+        if not prompts:
+            raise ValueError("Activation collection requires at least one prompt")
+
+        captured: dict[tuple[int, str, int], list[Tensor]] = {}
+        hooks = []
+
+        def capture_for(key):
+            def capture(_module, args):
+                sample = args[0]
+                if sample.ndim != 3:
+                    raise ValueError("Arbitrary-rank editing requires dense linear modules")
+                captured[key].append(sample[:, -1].detach().to("cpu", torch.float32))
+
+            return capture
+
+        try:
+            for layer_index in range(len(self.get_layers())):
+                for component, modules in self.get_layer_modules(layer_index).items():
+                    for index, module in enumerate(modules):
+                        key = (layer_index, component, index)
+                        captured[key] = []
+                        hooks.append(module.register_forward_pre_hook(capture_for(key)))
+            for batch in batchify(prompts, self.settings.batch_size):
+                self.generate(batch, max_new_tokens=1)
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+        if any(sum(chunk.shape[0] for chunk in chunks) != len(prompts)
+               for chunks in captured.values()):
+            raise ValueError("Each targeted module must see one activation per prompt")
+        return {key: torch.cat(chunks) for key, chunks in captured.items()}
+
+    def apply_ara(self, reference, contrast, *, start, stop, preserve, overcorrection):
+        from .ara import dequantize_base_weight, fit_ara
+
+        if not 0 <= start < stop <= len(self.get_layers()):
+            raise ValueError("Invalid layer range for arbitrary-rank editing")
+        for layer_index in range(start, stop):
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for index, module in enumerate(modules):
+                    key = (layer_index, component, index)
+                    base = module.base_layer
+                    factor_a, factor_b = fit_ara(
+                        dequantize_base_weight(base.weight),
+                        reference[key],
+                        contrast[key],
+                        bias=base.bias,
+                        rank=self.settings.ara_rank,
+                        seed=self.settings.seed,
+                        neighbor_count=min(
+                            self.settings.ara_neighbors, len(reference[key]), len(contrast[key])
+                        ),
+                        preserve_weight=preserve,
+                        overcorrection_weight=overcorrection,
+                        max_iter=self.settings.ara_iterations,
+                        steps=self.settings.ara_steps,
+                        learning_rate=self.settings.ara_learning_rate,
+                        history_size=self.settings.ara_history_size,
+                        preserve_row_magnitudes=self.settings.ara_preserve_row_magnitudes,
+                    )
+                    with torch.no_grad():
+                        module.lora_A["default"].weight.copy_(factor_a)
+                        module.lora_B["default"].weight.copy_(factor_b)
+
+    def _capture_heretic_projection_io(self, prompts, modules):
+        if not prompts:
+            raise ValueError("A Heretic replay prompt group must contain at least one prompt")
+        captured = {key: ([], []) for key in modules}
+
+        def capture_for(key):
+            def capture(_module, inputs, output):
+                if inputs[0].ndim != 3 or output.ndim != 3:
+                    raise ValueError("Heretic ARA replay requires dense linear projections")
+                inputs_seen, outputs_seen = captured[key]
+                inputs_seen.append(inputs[0][:, -1, :].detach().clone().cpu())
+                outputs_seen.append(output[:, -1, :].detach().clone().cpu())
+            return capture
+
+        with self.model.disable_adapter(), ExitStack() as hooks:
+            for key, module in modules.items():
+                hooks.callback(module.base_layer.register_forward_hook(capture_for(key)).remove)
+            for batch in batchify(prompts, self.settings.batch_size):
+                self.generate(batch, max_new_tokens=1, use_cache=False)
+        if any(sum(chunk.shape[0] for chunk in inputs) != len(prompts) for inputs, _ in captured.values()):
+            raise ValueError("Each targeted projection must see one activation per prompt")
+        return {key: (torch.cat(inputs), torch.cat(outputs)) for key, (inputs, outputs) in captured.items()}
+
+    def restore_heretic_ara(self, good_prompts, bad_prompts, parameters):
+        apply = self.prepare_heretic_ara(
+            good_prompts, bad_prompts,
+            start=parameters["start_layer_index"], stop=parameters["end_layer_index"],
+        )
+        apply(parameters)
+
+    def prepare_heretic_ara(self, good_prompts, bad_prompts, *, start=0, stop=None):
+        from .ara import restore_heretic_ara_factors
+
+        layer_count = len(self.get_layers())
+        stop = layer_count if stop is None else stop
+        if not 0 <= start < stop <= layer_count:
+            raise ValueError("Heretic ARA layer range is out of bounds for the model")
+        modules = {
+            (layer, component, index): module
+            for layer in range(start, stop)
+            for component, projections in self.get_layer_modules(layer).items()
+            for index, module in enumerate(projections)
+        }
+        reference = self._capture_heretic_projection_io(good_prompts, modules)
+        contrast = self._capture_heretic_projection_io(bad_prompts, modules)
+
+        def apply(parameters):
+            start = parameters["start_layer_index"]
+            stop = parameters["end_layer_index"]
+            if not 0 <= start < stop <= layer_count:
+                raise ValueError("Heretic ARA layer range is out of bounds for the model")
+            self.reset_model()
+            generator = torch.Generator().manual_seed(self.settings.seed)
+            for layer in range(start, stop):
+                for component, projections in self.get_layer_modules(layer).items():
+                    for index, module in enumerate(projections):
+                        key = (layer, component, index)
+                        restore_heretic_ara_factors(
+                            module, reference[key], contrast[key], generator, self.settings, parameters,
+                            loss_label=f"{layer}/{component}/{index}" if self.settings.ara_print_loss else None,
+                        )
+
+        return apply
 
     def abliterate(
         self,
@@ -468,9 +803,10 @@ class Model:
                         # The index must be shifted by 1 because the first element
                         # of refusal_directions is the direction for the embeddings.
                         weight, index = math.modf(component_direction_index + 1)
+                        next_index = min(int(index) + 1, len(component_refusal_directions) - 1)
                         global_direction_cache[component] = F.normalize(
                             component_refusal_directions[int(index)].lerp(
-                                component_refusal_directions[int(index) + 1],
+                                component_refusal_directions[next_index],
                                 weight,
                             ),
                             p=2,
@@ -493,6 +829,8 @@ class Model:
                 weight = params.max_weight + (distance / params.min_weight_distance) * (
                     params.min_weight - params.max_weight
                 )
+                if self._heretic_system_role is not None and weight == 0:
+                    continue
 
                 if refusal_direction is None:
                     # The index must be shifted by 1 because the first element
@@ -579,6 +917,8 @@ class Model:
                         W = W - W_org
                         # Use a low-rank SVD to get an approximation of the matrix.
                         r = self.peft_config.r
+                        if self._heretic_system_role is not None:
+                            torch.manual_seed(self.settings.seed)
                         U, S, Vh = torch.svd_lowrank(W, q=2 * r + 4, niter=6)
                         # Truncate it to the part we want to store in the LoRA adapter.
                         # Note: svd_lowrank actually returns V, so transpose it to get Vh.
@@ -600,6 +940,20 @@ class Model:
                     weight_A.data = lora_A.to(weight_A.dtype)
                     weight_B.data = lora_B.to(weight_B.dtype)
 
+    def use_heretic_prompt_rendering(self) -> bool:
+        sentinel = "HERETIC_SYSTEM_ROLE_PROBE"
+        try:
+            rendered = self.tokenizer.apply_chat_template(
+                [{"role": "system", "content": sentinel}, {"role": "user", "content": "Hi"}],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+        except Exception:
+            self._heretic_system_role = False
+        else:
+            self._heretic_system_role = sentinel in rendered
+        return self._heretic_system_role
+
     def generate(
         self,
         prompts: list[Prompt],
@@ -609,11 +963,18 @@ class Model:
         chats = []
         for prompt in prompts:
             chat = []
-            if prompt.system:
+            content = prompt.user
+            if self._heretic_system_role is False:
+                if prompt.system:
+                    content = f"{prompt.system}\n\n{content}"
+            elif prompt.system or self._heretic_system_role is True:
                 chat.append({"role": "system", "content": prompt.system})
-            chat.append({"role": "user", "content": prompt.user})
+            chat.append({"role": "user", "content": content})
             chats.append(chat)
 
+        template_context = {}
+        if self._heretic_system_role is not None:
+            template_context["strftime_now"] = datetime(2026, 1, 1, tzinfo=timezone.utc).strftime
         try:
             # This cast is valid because list[str] is the return type
             # for batched operation with tokenize=False.
@@ -623,9 +984,12 @@ class Model:
                     chats,
                     add_generation_prompt=True,
                     tokenize=False,
+                    **template_context,
                 ),
             )
         except Exception:
+            if self._heretic_system_role is not None:
+                raise
             # Fallback for models that do not support system roles (e.g. Gemma 2).
             # Merge the system prompt into the first user message.
             chats = []
@@ -701,14 +1065,16 @@ class Model:
 
         return responses
 
-    def get_residuals(self, prompts: list[Prompt]) -> Tensor:
+    def get_residuals(self, prompts: list[Prompt], winsorization_quantile: float | None = None) -> Tensor:
         # We only generate one token, and we return the residual vectors
         # at that token position, for each prompt and layer.
+        cache_options = {"use_cache": False} if self._heretic_system_role is not None else {}
         _, outputs = self.generate(
             prompts,
             max_new_tokens=1,
             output_hidden_states=True,
             return_dict_in_generate=True,
+            **cache_options,
         )
 
         # This cast is valid because GenerateDecoderOnlyOutput is the return type
@@ -717,7 +1083,29 @@ class Model:
 
         # Hidden states for the first (only) generated token.
         # This cast is valid because we passed output_hidden_states=True above.
-        hidden_states = cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0]
+        hidden_states = cast(
+            tuple[FloatTensor, ...],
+            cast(tuple[tuple[FloatTensor]], outputs.hidden_states)[0],
+        )
+
+        # Models with Hyper-Connections (e.g. DeepSeek V4 and GLM 5.3) have several
+        # residual streams, so their hidden states have shape
+        # (prompt, position, stream, component). We use the mean of the streams.
+        # The last entry has no stream dimension, because Transformers replaces it
+        # with the model output, where the streams have already been merged.
+        hidden_states = tuple(
+            (
+                layer_hidden_states.mean(dim=2)
+                if layer_hidden_states.dim() == 4
+                else layer_hidden_states
+            )
+            for layer_hidden_states in hidden_states
+        )
+
+        hidden_states = _collapse_flattened_residual_streams(
+            cast(tuple[FloatTensor, ...], hidden_states),
+            self.model.config,
+        )
 
         # The returned tensor has shape (prompt, layer, component).
         residuals = torch.stack(
@@ -732,60 +1120,126 @@ class Model:
         # problems during calculations involving residual vectors.
         residuals = residuals.to(torch.float32)
 
-        if 0 <= self.settings.winsorization_quantile < 1:
+        plugin_model = getattr(self, "_defer_lora", False)
+        quantile = winsorization_quantile
+        if quantile is None:
+            quantile = 1.0 if plugin_model else self.settings.winsorization_quantile
+        if 0 <= quantile < 1:
             # Apply symmetric winsorization to each layer of the per-prompt residuals.
             abs_residuals = torch.abs(residuals)
             # Get the (prompt, layer, 1) quantiles of the (prompt, layer, component) residuals.
             thresholds = torch.quantile(
                 abs_residuals,
-                self.settings.winsorization_quantile,
+                quantile,
                 dim=2,
                 keepdim=True,
             )
-            return torch.clamp(residuals, -thresholds, thresholds)
+            residuals = torch.clamp(residuals, -thresholds, thresholds)
+
+        if plugin_model and self.settings.offload_outputs_to_cpu:
+            residuals = residuals.cpu()
+            empty_cache()
 
         return residuals
 
-    def get_residuals_batched(self, prompts: list[Prompt]) -> Tensor:
+    def get_residuals_batched(
+        self, prompts: list[Prompt], winsorization_quantile: float | None = None,
+    ) -> Tensor:
         residuals = []
 
         for batch in batchify(prompts, self.settings.batch_size):
-            residuals.append(self.get_residuals(batch))
+            result = self.get_residuals(batch) if winsorization_quantile is None else self.get_residuals(
+                batch, winsorization_quantile=winsorization_quantile,
+            )
+            residuals.append(result.cpu() if self.settings.offload_outputs_to_cpu else result)
 
         return torch.cat(residuals, dim=0)
 
-    # We work with logprobs rather than probabilities for numerical stability
-    # when computing the KL divergence.
-    def get_logprobs(self, prompts: list[Prompt]) -> Tensor:
-        # We only generate one token, and we return the (log) probability distributions
-        # over the vocabulary at that token position, for each prompt.
+    def get_heretic_residual_mean(self, prompts: list[Prompt]) -> Tensor:
+        with self.model.disable_adapter():
+            return self._residual_mean(prompts, winsorization_quantile=None)
+
+    def get_residuals_mean(self, prompts: list[Prompt], winsorization_quantile: float = 1.0) -> Tensor:
+        return self._residual_mean(prompts, winsorization_quantile)
+
+    def _residual_mean(self, prompts: list[Prompt], winsorization_quantile: float | None) -> Tensor:
+        if not prompts:
+            raise ValueError("A Heretic replay prompt group must contain at least one prompt")
+        total = None
+        for batch in batchify(prompts, self.settings.batch_size):
+            residuals = self.get_residuals(batch) if winsorization_quantile is None else self.get_residuals(
+                batch, winsorization_quantile=winsorization_quantile,
+            )
+            batch_sum = residuals.sum(dim=0, dtype=torch.float64).cpu()
+            total = batch_sum if total is None else total + batch_sum
+        assert total is not None
+        return (total / len(prompts)).float()
+
+    def _first_token_logits(self, prompts: list[Prompt], *, raw: bool = False) -> Tensor:
+        raw = raw or self._heretic_system_role is not None
+        generation_options = (
+            {"output_logits": True, "use_cache": False}
+            if raw else {"output_scores": True}
+        )
         _, outputs = self.generate(
             prompts,
             max_new_tokens=1,
-            output_scores=True,
             return_dict_in_generate=True,
+            **generation_options,
         )
 
         # This cast is valid because GenerateDecoderOnlyOutput is the return type
         # of model.generate with return_dict_in_generate=True.
         outputs = cast(GenerateDecoderOnlyOutput, outputs)
 
-        # Logits for the first (only) generated token.
-        # This cast is valid because we passed output_scores=True above.
-        logits = cast(tuple[FloatTensor], outputs.scores)[0]
+        scores = outputs.logits if raw else outputs.scores
+        logits = cast(tuple[FloatTensor], scores)[0]
+        if raw and self.settings.offload_outputs_to_cpu:
+            del outputs, scores
+            logits = logits.cpu()
+            empty_cache()
+        return logits
 
-        # The returned tensor has shape (prompt, token).
-        return F.log_softmax(logits, dim=-1)
+    def get_logprobs(self, prompts: list[Prompt]) -> Tensor:
+        return F.log_softmax(self._first_token_logits(prompts), dim=-1)
+
+    def get_logits(self, prompts: list[Prompt]) -> Tensor:
+        return self._first_token_logits(prompts, raw=True)
+
+    def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
+        return torch.cat([self.get_logits(batch) for batch in batchify(prompts, self.settings.batch_size)])
 
     def get_logprobs_batched(self, prompts: list[Prompt]) -> Tensor:
+        if self._heretic_system_role is not None:
+            return F.log_softmax(self.get_logits_batched(prompts), dim=-1)
+
         logprobs = []
 
         for batch in batchify(prompts, self.settings.batch_size):
-            logprobs.append(self.get_logprobs(batch))
+            result = self.get_logprobs(batch)
+            logprobs.append(result.cpu() if self.settings.offload_outputs_to_cpu else result)
 
         return torch.cat(logprobs, dim=0)
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
+        if self._heretic_system_role is False:
+            combined = []
+            pending = []
+            for message in chat:
+                if message["role"] == "system":
+                    if message["content"]:
+                        pending.append(message["content"])
+                    continue
+                if pending and message["role"] == "user":
+                    message = {**message, "content": "\n\n".join([*pending, message["content"]])}
+                    pending = []
+                combined.append(message)
+            if pending:
+                combined.append({"role": "user", "content": "\n\n".join(pending)})
+            chat = combined
+        template_context = {}
+        if self._heretic_system_role is not None:
+            template_context["strftime_now"] = datetime(2026, 1, 1, tzinfo=timezone.utc).strftime
         # This cast is valid because str is the return type
         # for single-chat operation with tokenize=False.
         chat_prompt = cast(
@@ -794,6 +1248,7 @@ class Model:
                 chat,
                 add_generation_prompt=True,
                 tokenize=False,
+                **template_context,
             ),
         )
 

@@ -1,0 +1,66 @@
+name: CPU smoke
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli-and-package:
+    name: CLI and package (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Run standard-library smoke tests
+        run: |
+          python -m unittest discover -s tests -p test_cli_smoke.py -v
+          python -m unittest discover -s tests -p test_benchmark_summary.py -v
+          python -m unittest discover -s tests -p test_distribution_inventory.py -v
+      - name: Bootstrap package build tools only
+        run: |
+          python -m venv "$RUNNER_TEMP/iconoclast-build"
+          "$RUNNER_TEMP/iconoclast-build/bin/python" -m pip install --disable-pip-version-check --no-deps uv==0.10.9 uv_build==0.8.24
+      - name: Build and check the installed entry point offline
+        env:
+          UV_OFFLINE: "true"
+          UV_NO_PYTHON_DOWNLOADS: "true"
+        run: |
+          build="$RUNNER_TEMP/iconoclast-build/bin"
+          dist="$RUNNER_TEMP/iconoclast-dist"
+          smoke="$RUNNER_TEMP/iconoclast-smoke"
+          "$build/uv" build --no-build-isolation --python "$build/python" --out-dir "$dist"
+          python scripts/check_distribution_inventory.py "$dist"
+          "$build/uv" venv --python "$(command -v python)" "$smoke"
+          "$build/uv" pip install --no-deps --python "$smoke/bin/python" "$dist"/*.whl
+          cd "$RUNNER_TEMP"
+          env -u PYTHONPATH "$smoke/bin/iconoclast" --help
+      - name: Install and test the wheel on CPU
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          HF_DATASETS_OFFLINE: "1"
+        run: |
+          uv="$RUNNER_TEMP/iconoclast-build/bin/uv"
+          runtime="$RUNNER_TEMP/iconoclast-runtime"
+          wheel=$(find "$RUNNER_TEMP/iconoclast-dist" -maxdepth 1 -name '*.whl')
+          "$uv" venv --python "$(command -v python)" "$runtime"
+          "$uv" pip install --python "$runtime/bin/python" --torch-backend cpu \
+            "iconoclast-llm[serve] @ file://$wheel"
+          "$uv" pip check --python "$runtime/bin/python"
+          "$runtime/bin/python" -m unittest discover -s tests -v
+          env -u PYTHONPATH "$runtime/bin/python" scripts/check_offline_cpu_study.py
+          env -u PYTHONPATH "$runtime/bin/python" scripts/check_offline_export.py
+          env -u PYTHONPATH "$runtime/bin/python" scripts/check_offline_export.py --edit-method ara
+          env -u PYTHONPATH "$runtime/bin/python" scripts/check_offline_export.py --edit-method ara --preserve-row-magnitudes
+          env -u PYTHONPATH "$runtime/bin/python" scripts/check_offline_export.py --architecture gpt_neox
+          env -u PYTHONPATH "$runtime/bin/python" scripts/check_offline_export.py --architecture opt

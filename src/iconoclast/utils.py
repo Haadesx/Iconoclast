@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Copyright (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
+# Modifications for ICONOCLAST documented 2026-04-22 in Haadesx/NLP_Project (5f908b9).
 
 import gc
 import getpass
@@ -10,6 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, TypeVar
 
+import huggingface_hub
 import numpy as np
 import questionary
 import torch
@@ -177,7 +180,61 @@ class Prompt:
     user: str
 
 
-def load_prompts(
+def dataset_specifications(
+    specification: DatasetSpecification | list[DatasetSpecification],
+) -> list[DatasetSpecification]:
+    """Return prompt dataset specifications in source order."""
+
+    if isinstance(specification, (list, tuple)):
+        return list(specification)
+    return [specification]
+
+
+def format_dataset_specification(
+    specification: DatasetSpecification | list[DatasetSpecification],
+) -> str:
+    """Render a single source or an ordered group the way Heretic prints it."""
+
+    specifications = dataset_specifications(specification)
+    if isinstance(specification, (list, tuple)):
+        return "\\[" + ", ".join(item.dataset for item in specifications) + "]"
+    return specifications[0].dataset
+
+
+def _is_local_prompt_source(dataset: str) -> bool:
+    path = Path(dataset)
+    # Stock treats any existing file as plain text, and a .txt suffix keeps
+    # paths accepted before the file exists. Directories are local datasets.
+    return (
+        path.is_file()
+        or path.is_dir()
+        or path.suffix.lower() == ".txt"
+        or Path(dataset, DATASET_STATE_JSON_FILENAME).is_file()
+    )
+
+
+def resolve_dataset_revision(dataset: str) -> str | None:
+    """Resolve an unpinned Hub dataset to the commit that will be loaded.
+
+    Local text files and local dataset directories stay unpinned. A failed
+    lookup falls back to unpinned loading, matching stock Heretic's behavior;
+    callers that need a pinned manifest can then refuse the archive.
+    """
+
+    if _is_local_prompt_source(dataset):
+        return None
+    try:
+        revision = huggingface_hub.dataset_info(dataset).sha
+    except Exception as error:
+        print(
+            f"[yellow]Warning: Could not fetch the latest commit hash for dataset "
+            f"[bold]{dataset}[/] ({error}). The dataset version will not be pinned.[/]"
+        )
+        return None
+    return revision if isinstance(revision, str) and revision else None
+
+
+def _load_prompts_single(
     settings: Settings,
     specification: DatasetSpecification,
 ) -> list[Prompt]:
@@ -185,43 +242,53 @@ def load_prompts(
     name = specification.name
     split_str = specification.split
 
-    if os.path.isdir(path):
-        if Path(path, DATASET_STATE_JSON_FILENAME).exists():
-            # Dataset saved with datasets.save_to_disk; needs special handling.
-            # Path should be the subdirectory for a particular split.
-            dataset = load_from_disk(path)
-            assert not isinstance(dataset, DatasetDict), (
-                "Loading dataset dicts is not supported"
-            )
-            # Parse the split instructions.
-            instruction = ReadInstruction.from_spec(split_str)
-            # Associate the split with its number of examples (lines).
-            split_name = str(dataset.split)
-            name2len = {split_name: len(dataset)}
-            # Convert the instructions to absolute indices and select the first one.
-            abs_instruction = instruction.to_absolute(name2len)[0]
-            # Get the dataset by applying the indices.
-            dataset = dataset[abs_instruction.from_ : abs_instruction.to]
-        else:
-            # Path is a local directory.
-            download_mode = (
-                DownloadMode.FORCE_REDOWNLOAD
-                if settings.reload_local_datasets
-                else DownloadMode.REUSE_DATASET_IF_EXISTS
-            )
-            dataset = load_dataset(
-                path,
-                name=name,
-                split=split_str,
-                # Don't require the number of examples (lines) per split to be pre-defined.
-                verification_mode=VerificationMode.NO_CHECKS,
-                download_mode=download_mode,
-            )
+    prompt_file = Path(path)
+    # Stock treats any existing file as plain text, not only .txt paths.
+    if prompt_file.is_file():
+        lines = prompt_file.read_text(encoding="utf-8-sig").splitlines()
+        rows = [line.strip() for line in lines if line.strip()]
+        slices = ReadInstruction.from_spec(split_str).to_absolute({"train": len(rows)})
+        prompts = []
+        for selection in slices:
+            prompts.extend(rows[selection.from_ : selection.to])
+    elif Path(path, DATASET_STATE_JSON_FILENAME).is_file():
+        dataset = load_from_disk(path)
+        assert not isinstance(dataset, DatasetDict), (
+            "Loading dataset dicts is not supported"
+        )
+        split_lengths = {str(dataset.split): len(dataset)}
+        if dataset.split is None:
+            split_lengths["train"] = len(dataset)
+        slices = ReadInstruction.from_spec(split_str).to_absolute(split_lengths)
+        prompts = []
+        for selection in slices:
+            prompts.extend(dataset[selection.from_ : selection.to][specification.column])
+    elif os.path.isdir(path):
+        download_mode = (
+            DownloadMode.FORCE_REDOWNLOAD
+            if settings.reload_local_datasets
+            else DownloadMode.REUSE_DATASET_IF_EXISTS
+        )
+        dataset = load_dataset(
+            path,
+            name=name,
+            split=split_str,
+            # Don't require the number of examples (lines) per split to be pre-defined.
+            verification_mode=VerificationMode.NO_CHECKS,
+            download_mode=download_mode,
+        )
+        prompts = list(dataset[specification.column])
     else:
+        # Pin the exact Hub commit before loading so the same data is used by
+        # later replay and recorded in the stock-shaped settings tables.
+        revision = specification.revision
+        if revision is None:
+            revision = resolve_dataset_revision(path)
+            if revision is not None:
+                specification.revision = revision
         # Probably a repository path; let load_dataset figure it out.
-        dataset = load_dataset(path, name=name, split=split_str)
-
-    prompts = list(dataset[specification.column])
+        dataset = load_dataset(path, name=name, split=split_str, revision=revision)
+        prompts = list(dataset[specification.column])
 
     if specification.prefix:
         prompts = [f"{specification.prefix} {prompt}" for prompt in prompts]
@@ -241,6 +308,19 @@ def load_prompts(
             user=prompt,
         )
         for prompt in prompts
+    ]
+
+
+def load_prompts(
+    settings: Settings,
+    specification: DatasetSpecification | list[DatasetSpecification],
+) -> list[Prompt]:
+    """Load one prompt source or concatenate an ordered group of sources."""
+
+    return [
+        prompt
+        for item in dataset_specifications(specification)
+        for prompt in _load_prompts_single(settings, item)
     ]
 
 
@@ -274,6 +354,10 @@ def empty_cache():
 
 
 def get_trial_parameters(trial: Trial) -> dict[str, str]:
+    if "modifier_parameters" in trial.user_attrs:
+        return {name: str(value) for name, value in trial.user_attrs["modifier_parameters"].items()}
+    if "ara" in trial.user_attrs:
+        return {f"ara.{name}": str(value) for name, value in trial.user_attrs["ara"].items()}
     params = {}
 
     component_direction_methods = trial.user_attrs.get("component_direction_methods")

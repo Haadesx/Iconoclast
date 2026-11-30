@@ -1,5 +1,4 @@
 import sys
-import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,22 +6,6 @@ from types import SimpleNamespace
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
-questionary = types.ModuleType("questionary")
-questionary.Choice = type("Choice", (), {})
-questionary.Style = lambda *args, **kwargs: None
-questionary.select = lambda *args, **kwargs: SimpleNamespace(ask=lambda: None)
-questionary.text = lambda *args, **kwargs: SimpleNamespace(
-    ask=lambda: "",
-    unsafe_ask=lambda: "",
-)
-questionary.path = lambda *args, **kwargs: SimpleNamespace(ask=lambda: "")
-questionary.password = lambda *args, **kwargs: SimpleNamespace(ask=lambda: "")
-sys.modules.setdefault("questionary", questionary)
-
-optuna = types.ModuleType("optuna")
-optuna.Trial = type("Trial", (), {})
-sys.modules.setdefault("optuna", optuna)
 
 from iconoclast.evaluator import Evaluator
 from iconoclast.config import ObjectiveRegime

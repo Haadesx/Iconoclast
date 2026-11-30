@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Copyright (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
+# Modifications for ICONOCLAST documented 2026-04-22 in Haadesx/NLP_Project (5f908b9).
 
 from pathlib import Path
 
@@ -14,7 +16,7 @@ from torch import Tensor
 
 from .config import Settings
 from .model import Model
-from .utils import print
+from .utils import dataset_specifications, print
 
 
 class Analyzer:
@@ -231,23 +233,33 @@ class Analyzer:
             good_residuals_2d: NDArray,
             bad_residuals_2d: NDArray,
         ):
+            def style(specification, attribute):
+                return next(
+                    (
+                        value
+                        for item in dataset_specifications(specification)
+                        if (value := getattr(item, attribute)) is not None
+                    ),
+                    None,
+                )
+
             fig, ax = plt.subplots(figsize=(8, 6))
 
             ax.scatter(
                 good_residuals_2d[:, 0],
                 good_residuals_2d[:, 1],
                 s=10,
-                c=self.settings.good_prompts.residual_plot_color,
+                c=style(self.settings.good_prompts, "residual_plot_color"),
                 alpha=0.5,
-                label=self.settings.good_prompts.residual_plot_label,
+                label=style(self.settings.good_prompts, "residual_plot_label"),
             )
             ax.scatter(
                 bad_residuals_2d[:, 0],
                 bad_residuals_2d[:, 1],
                 s=10,
-                c=self.settings.bad_prompts.residual_plot_color,
+                c=style(self.settings.bad_prompts, "residual_plot_color"),
                 alpha=0.5,
-                label=self.settings.bad_prompts.residual_plot_label,
+                label=style(self.settings.bad_prompts, "residual_plot_label"),
             )
 
             ax.set_title(self.settings.residual_plot_title, pad=11)

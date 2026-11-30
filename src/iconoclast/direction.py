@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 # Copyright (C) 2025-2026 Varesh Patel, Urvi Desai, Aparajita Sarkar + contributors
+# Modifications for ICONOCLAST documented 2026-04-22 in Haadesx/NLP_Project (5f908b9).
 
 import torch
 import torch.linalg as LA
@@ -30,9 +32,10 @@ def compute_direction_candidates(
     good_var = good_residuals.var(dim=0, correction=0)
     bad_var = bad_residuals.var(dim=0, correction=0)
     pooled_var = 0.5 * (good_var + bad_var)
-    variance_scaled_delta = (bad_means - good_means) / torch.sqrt(
-        pooled_var + variance_floor
+    scale = torch.sqrt(pooled_var + variance_floor).clamp_min(
+        torch.finfo(pooled_var.dtype).eps
     )
+    variance_scaled_delta = (bad_means - good_means) / scale
     variance_directions = normalize_rows(variance_scaled_delta)
 
     return {
@@ -73,8 +76,8 @@ def compute_benign_subspace_basis(
         layer_residuals = centered_residuals[:, layer_index, :]
         if torch.count_nonzero(layer_residuals).item() == 0:
             basis_vectors.append(
-                torch.empty(
-                    0,
+                torch.zeros(
+                    max_rank,
                     hidden_size,
                     dtype=good_residuals.dtype,
                     device=good_residuals.device,

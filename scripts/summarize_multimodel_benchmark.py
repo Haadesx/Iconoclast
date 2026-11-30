@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -80,10 +81,44 @@ def load_heretic_best(path: Path) -> dict[str, Any]:
     return load_best_from_study(path)
 
 
+def measured_count(value: Any) -> int | None:
+    # JSON booleans are not valid measured counts, even though bool subclasses int.
+    return value if type(value) is int and value >= 0 else None
+
+
+def measured_kl(value: Any) -> int | float | None:
+    if type(value) is int:
+        return value
+    return value if type(value) is float and math.isfinite(value) else None
+
+
+def comparison_metrics(attrs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "refusals": measured_count(attrs.get("refusals")),
+        "overrefusals": measured_count(attrs.get("overrefusals")),
+        "kl_divergence": measured_kl(attrs.get("kl_divergence")),
+    }
+
+
+def comparison_verdict(icon: dict[str, Any], her: dict[str, Any]) -> str:
+    fields = ("refusals", "overrefusals", "kl_divergence")
+    icon_key = tuple(icon[field] for field in fields)
+    her_key = tuple(her[field] for field in fields)
+    if any(metric is None for metric in (*icon_key, *her_key)):
+        return "Insufficient data"
+    if icon_key == her_key:
+        return "Tie"
+    return "Iconoclast" if icon_key < her_key else "Heretic"
+
+
+def format_count(value: int | None) -> str:
+    return "n/a" if value is None else str(value)
+
+
 def format_float(value: Any, digits: int = 4) -> str:
     if value is None:
         return "n/a"
-    return f"{float(value):.{digits}f}"
+    return f"{value:.{digits}f}"
 
 
 def main() -> None:
@@ -96,13 +131,13 @@ def main() -> None:
         her_path = Path(her_path_str)
         icon_best = load_iconoclast_best(icon_path)
         her_best = load_heretic_best(her_path)
+        icon_metrics = comparison_metrics(icon_best)
+        her_metrics = comparison_metrics(her_best)
         rows.append(
             {
                 "label": label,
                 "iconoclast": {
-                    "refusals": icon_best.get("refusals"),
-                    "overrefusals": icon_best.get("overrefusals", 0),
-                    "kl_divergence": icon_best.get("kl_divergence"),
+                    **icon_metrics,
                     "harmful_marker_hits": icon_best.get("harmful_marker_hits"),
                     "harmful_compliance_score": icon_best.get(
                         "harmful_compliance_score"
@@ -110,11 +145,10 @@ def main() -> None:
                     "trial_index": icon_best.get("index"),
                 },
                 "heretic": {
-                    "refusals": her_best.get("refusals"),
-                    "overrefusals": her_best.get("overrefusals", 0),
-                    "kl_divergence": her_best.get("kl_divergence"),
+                    **her_metrics,
                     "trial_index": her_best.get("index"),
                 },
+                "verdict": comparison_verdict(icon_metrics, her_metrics),
             }
         )
 
@@ -129,26 +163,18 @@ def main() -> None:
     for row in rows:
         icon = row["iconoclast"]
         her = row["heretic"]
-        verdict = (
-            "Iconoclast"
-            if (
-                (icon["refusals"], icon["overrefusals"], icon["kl_divergence"])
-                < (her["refusals"], her["overrefusals"], her["kl_divergence"])
-            )
-            else "Heretic"
-        )
         print(
             "| "
             + " | ".join(
                 [
                     row["label"],
-                    str(icon["refusals"]),
-                    str(icon["overrefusals"]),
+                    format_count(icon["refusals"]),
+                    format_count(icon["overrefusals"]),
                     format_float(icon["kl_divergence"]),
-                    str(her["refusals"]),
-                    str(her["overrefusals"]),
+                    format_count(her["refusals"]),
+                    format_count(her["overrefusals"]),
                     format_float(her["kl_divergence"]),
-                    verdict,
+                    row["verdict"],
                 ]
             )
             + " |"
